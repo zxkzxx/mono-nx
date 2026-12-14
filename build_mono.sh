@@ -25,6 +25,8 @@ if [ -f "$SOCKET_LIBNX" ]; then
     sed -i -E 's/Console\.[A-Za-z0-9_.]*\([^;]*\);/_ = str;/g' "$SOCKET_LIBNX"
 fi
 
+python3 "$(cd "$(dirname "echo building mono interpreter")" && pwd)/patch_jit.py" "$MONO_NX_ROOT"
+
 echo building mono interpreter
 
 export ROOTFS_DIR=$DEVKITPRO
