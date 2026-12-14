@@ -19,6 +19,12 @@ fi
 
 pushd $MONO_NX_ROOT
 
+# Fix Release build: System.Net.Sockets does not reference System.Console in Release
+SOCKET_LIBNX="src/libraries/System.Net.Sockets/src/System/Net/Sockets/SocketAsyncEngine.Libnx.cs"
+if [ -f "$SOCKET_LIBNX" ]; then
+    sed -i -E 's/Console\.[A-Za-z0-9_.]*\([^;]*\);/{}/g' "$SOCKET_LIBNX"
+fi
+
 echo building mono interpreter
 
 export ROOTFS_DIR=$DEVKITPRO
