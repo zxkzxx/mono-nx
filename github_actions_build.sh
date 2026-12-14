@@ -12,16 +12,4 @@ cd ..
 # Prepare sdk release
 ./gather_sdk.sh
 
-# Build mono-nx demos
-cd managed
-./managed_build.sh
-
-cd ../native/interpreter
-make -j4
-
-cd ../aot
-./build_aot.sh
-make -j4
-
-cd ../..
-./copy_sd_files.sh
+# Skipped demo build (Release SDK only)

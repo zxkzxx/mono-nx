@@ -19,9 +19,3 @@ jobs:
       with:
         archive: false
         path: mono-nx-sdk-linux-x64.zip
-    - name: Upload demo release
-      uses: actions/upload-artifact@v7.0.1
-      with:
-        archive: false
-        path: sd_files.zip
-      
