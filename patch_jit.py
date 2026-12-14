@@ -16,8 +16,9 @@ def patch_mono_tls(path):
         f.write(s)
     print("[OK] Patched mono-tls.c (null TLS destructor guard)")
 
-def patch_codeman_libnx(path):
-    new_src = r'''#include "config.h"
+def patch_codeman_libnx(root):
+    path = os.path.join(root, "src", "mono", "mono", "utils", "mono-codeman-libnx.c")
+    code = r'''#include "config.h"
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
@@ -28,104 +29,97 @@ def patch_codeman_libnx(path):
 #include "mono-logger-internals.h"
 #include "mono-codeman-libnx.h"
 
-#define NX_JIT_POOL_SIZE (64u * 1024u * 1024u)
-#define NX_JIT_ALIGN     4096u
+#define NX_JIT_POOL_SIZE (64 * 1024 * 1024)
+#define NX_JIT_ALIGN 0x1000
 
 static mono_mutex_t g_jit_list_mutex;
-static JitAreaNode* g_jit_list = NULL;
-static JitAreaNode* g_jit_free_list = NULL;
+static bool g_jit_mutex_init = false;
 static Jit g_pool_jit;
 static bool g_pool_ready = false;
-static size_t g_pool_used = 0;
+static size_t g_pool_offset = 0;
 
-static bool nx_jit_init_pool_locked(void)
+static JitAreaNode* g_jit_list = NULL;
+static JitAreaNode* g_jit_free_list = NULL;
+
+static void ensure_jit_init(void)
 {
-    if (g_pool_ready)
-        return true;
-
-    Result rc = jitCreate(&g_pool_jit, NX_JIT_POOL_SIZE);
-    if (R_FAILED(rc))
+    if (!g_jit_mutex_init)
     {
-        mono_trace_error(MONO_TRACE_DIAGNOSTICS, "jitCreate pool failed %x size=%x", rc, NX_JIT_POOL_SIZE);
-        return false;
+        mono_os_mutex_init(&g_jit_list_mutex);
+        g_jit_mutex_init = true;
     }
-
-    if (g_pool_jit.type != JitType_CodeMemory)
-    {
-        jitClose(&g_pool_jit);
-        mono_trace_error(MONO_TRACE_DIAGNOSTICS, "jitCreate pool failed, unsupported type %d", g_pool_jit.type);
-        return false;
-    }
-
-    g_pool_ready = true;
-    g_pool_used = 0;
-    mono_trace(G_LOG_LEVEL_DEBUG, MONO_TRACE_DIAGNOSTICS, "Created single JIT pool size=%lx rw=%p rx=%p",
-        g_pool_jit.size, g_pool_jit.rw_addr, g_pool_jit.rx_addr);
-    return true;
 }
 
 JitAreaNode* nx_jit_new(size_t size)
 {
+    ensure_jit_init();
+    size = (size + NX_JIT_ALIGN - 1) & ~(size_t)(NX_JIT_ALIGN - 1);
     if (size == 0)
         size = NX_JIT_ALIGN;
-    size_t aligned = (size + (NX_JIT_ALIGN - 1)) & ~(size_t)(NX_JIT_ALIGN - 1);
 
     mono_os_mutex_lock(&g_jit_list_mutex);
 
-    if (!nx_jit_init_pool_locked())
+    if (!g_pool_ready)
     {
-        mono_os_mutex_unlock(&g_jit_list_mutex);
-        return NULL;
-    }
-
-    /* Try recycling a freed slice of sufficient size first */
-    JitAreaNode** pp = &g_jit_free_list;
-    while (*pp)
-    {
-        JitAreaNode* cand = *pp;
-        if (cand->nativeJit.size >= aligned)
+        Result rc = jitCreate(&g_pool_jit, NX_JIT_POOL_SIZE);
+        if (R_FAILED(rc))
         {
-            *pp = cand->next;
-            cand->next = g_jit_list;
-            g_jit_list = cand;
-            memset(cand->nativeJit.rw_addr, 0, cand->nativeJit.size);
             mono_os_mutex_unlock(&g_jit_list_mutex);
-            return cand;
+            mono_trace_error(MONO_TRACE_DIAGNOSTICS, "jitCreate pool failed %x size=%lx", rc, (unsigned long)NX_JIT_POOL_SIZE);
+            return NULL;
         }
-        pp = &cand->next;
+        g_pool_ready = true;
+        g_pool_offset = 0;
+        mono_trace_error(MONO_TRACE_DIAGNOSTICS, "Created single JIT pool size=%lx rw=%p rx=%p",
+            (unsigned long)g_pool_jit.size, g_pool_jit.rw_addr, g_pool_jit.rx_addr);
     }
 
-    if (g_pool_used + aligned > g_pool_jit.size)
+    JitAreaNode* prev_free = NULL;
+    JitAreaNode* cur_free = g_jit_free_list;
+    while (cur_free)
+    {
+        if (cur_free->nativeJit.size >= size)
+        {
+            if (prev_free)
+                prev_free->next = cur_free->next;
+            else
+                g_jit_free_list = cur_free->next;
+
+            cur_free->next = g_jit_list;
+            g_jit_list = cur_free;
+            mono_os_mutex_unlock(&g_jit_list_mutex);
+            return cur_free;
+        }
+        prev_free = cur_free;
+        cur_free = cur_free->next;
+    }
+
+    if (g_pool_offset + size > g_pool_jit.size)
     {
         mono_os_mutex_unlock(&g_jit_list_mutex);
         mono_trace_error(MONO_TRACE_DIAGNOSTICS, "JIT pool exhausted used=%lx req=%lx max=%lx",
-            g_pool_used, aligned, g_pool_jit.size);
+            (unsigned long)g_pool_offset, (unsigned long)size, (unsigned long)g_pool_jit.size);
         return NULL;
     }
 
-    size_t off = g_pool_used;
-    g_pool_used += aligned;
+    JitAreaNode* node = (JitAreaNode*)calloc(1, sizeof(JitAreaNode));
+    if (!node)
+    {
+        mono_os_mutex_unlock(&g_jit_list_mutex);
+        return NULL;
+    }
 
-    JitAreaNode* area = g_new0(JitAreaNode, 1);
-    area->nativeJit = g_pool_jit;
-    area->nativeJit.size = aligned;
-    area->nativeJit.rx_addr = (uint8_t*)g_pool_jit.rx_addr + off;
-    area->nativeJit.rw_addr = (uint8_t*)g_pool_jit.rw_addr + off;
-    area->next = g_jit_list;
-    g_jit_list = area;
+    node->nativeJit = g_pool_jit;
+    node->nativeJit.size = size;
+    node->nativeJit.rw_addr = (uint8_t*)g_pool_jit.rw_addr + g_pool_offset;
+    node->nativeJit.rx_addr = (uint8_t*)g_pool_jit.rx_addr + g_pool_offset;
+    g_pool_offset += size;
+
+    node->next = g_jit_list;
+    g_jit_list = node;
 
     mono_os_mutex_unlock(&g_jit_list_mutex);
-    return area;
-}
-
-static void nxlogf(const char* format, ...)
-{
-    char buffer[512];
-    va_list args;
-    va_start(args, format);
-    vsnprintf(buffer, sizeof(buffer), format, args);
-    va_end(args);
-    svcOutputDebugString(buffer, strlen(buffer));
+    return node;
 }
 
 void nx_jit_free(JitAreaNode* node)
@@ -133,15 +127,20 @@ void nx_jit_free(JitAreaNode* node)
     if (!node)
         return;
 
+    ensure_jit_init();
     mono_os_mutex_lock(&g_jit_list_mutex);
-    if (g_jit_list == node)
-        g_jit_list = node->next;
-    else
+    JitAreaNode* prev = NULL;
+    JitAreaNode* cur = g_jit_list;
+    while (cur && cur != node)
     {
-        JitAreaNode* prev = g_jit_list;
-        while (prev && prev->next != node)
-            prev = prev->next;
-        if (prev)
+        prev = cur;
+        cur = cur->next;
+    }
+    if (cur == node)
+    {
+        if (!prev)
+            g_jit_list = node->next;
+        else
             prev->next = node->next;
     }
     node->next = g_jit_free_list;
@@ -149,11 +148,24 @@ void nx_jit_free(JitAreaNode* node)
     mono_os_mutex_unlock(&g_jit_list_mutex);
 }
 
+void* nx_jit_rw_to_rx(void* address)
+{
+    if (g_pool_ready && address)
+    {
+        intptr_t addr = (intptr_t)address;
+        intptr_t rw = (intptr_t)g_pool_jit.rw_addr;
+        if (addr >= rw && addr < rw + (intptr_t)g_pool_jit.size)
+            return (void*)((intptr_t)g_pool_jit.rx_addr + (addr - rw));
+    }
+    return address;
+}
+
 JitAreaNode* nx_jit_find_area(void* address, JIT_AREA_LOOKUP type, ptrdiff_t* offset)
 {
     if (!address)
         return NULL;
 
+    ensure_jit_init();
     JitAreaNode* node = NULL;
     mono_os_mutex_lock(&g_jit_list_mutex);
 
@@ -218,7 +230,6 @@ void nx_jit_flush_cache_by_address(void* address)
 
 void mono_nx_jit_force_dispose(void)
 {
-    nxlogf("mono_nx_jit_force_dispose enter");
     if (g_pool_ready)
     {
         jitClose(&g_pool_jit);
@@ -226,22 +237,21 @@ void mono_nx_jit_force_dispose(void)
     }
     g_jit_list = NULL;
     g_jit_free_list = NULL;
-    nxlogf("mono_nx_jit_force_dispose finished");
 }
 '''
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(new_src)
-    print("[OK] Patched mono-codeman-libnx.c (64MB single pool + armICacheInvalidate)")
+        f.write(code)
+    print("[OK] Patched mono-codeman-libnx.c (64MB single pool + nx_jit_rw_to_rx + armICacheInvalidate)")
 
-def patch_mini_arm64(path):
+def patch_mini_arm64(root):
+    path = os.path.join(root, "src", "mono", "mono", "mini", "mini-arm64.c")
     with open(path, "r", encoding="utf-8") as f:
         s = f.read()
 
-    if "arm_patch_full_rx" in s:
+    if "nx_jit_rw_to_rx" in s:
         print("[OK] mini-arm64.c already patched")
         return
 
-    # 1. Fix create_thunk (cfg == NULL branch): RW->RX lookup & enable_write_ex around emit_thunk
     old_ct_1 = """\t} else {
 \t\tji = mini_jit_info_table_find (code);
 \t\tg_assert (ji);
@@ -255,9 +265,9 @@ def patch_mini_arm64(path):
 
     new_ct_1 = """\t} else {
 #ifdef TARGET_LIBNX
-\t\tguint8 *code_rx = mono_codeman_find_exec_address (code, "create_thunk");
-\t\tif (!code_rx)
-\t\t\tcode_rx = code;
+\t\textern void* nx_jit_rw_to_rx (void *address);
+\t\tguint8 *code_rx = (guint8 *)nx_jit_rw_to_rx (code);
+\t\ttarget = (guint8 *)nx_jit_rw_to_rx (target);
 \t\tji = mini_jit_info_table_find (code_rx);
 #else
 \t\tji = mini_jit_info_table_find (code);
@@ -275,7 +285,7 @@ def patch_mini_arm64(path):
 \t\torig_target = mono_arch_get_call_target (code + 4);
 #endif"""
 
-    assert old_ct_1 in s, "mini-arm64.c create_thunk header pattern not found!"
+    assert old_ct_1 in s, "mini-arm64.c create_thunk cfg==NULL pattern not found!"
     s = s.replace(old_ct_1, new_ct_1, 1)
 
     old_ct_2 = """\t\temit_thunk (target_thunk, target);
@@ -301,7 +311,6 @@ def patch_mini_arm64(path):
     assert old_ct_2 in s, "mini-arm64.c create_thunk emit_thunk pattern not found!"
     s = s.replace(old_ct_2, new_ct_2, 1)
 
-    # 2. Fix arm_patch_full: compute PC-relative disp using code_rx instead of code (RW)
     old_apf = """static void
 arm_patch_full (MonoCompile *cfg, guint8 *code, guint8 *target, int relocation)
 {
@@ -317,42 +326,30 @@ arm_patch_full (MonoCompile *cfg, guint8 *code, guint8 *target, int relocation)
 \t\t\tg_assert (arm_is_bl_disp (code, thunk));
 \t\t\tarm_b (code, thunk);
 \t\t}
-\t\tbreak;"""
+\t\tbreak;
+\tcase MONO_R_ARM64_BCC: {
+\t\tint cond;
 
-    new_apf = """static void
-arm_patch_full (MonoCompile *cfg, guint8 *code, guint8 *target, int relocation)
-{
-#ifdef TARGET_LIBNX
-\tguint8 *code_rx = mono_codeman_find_exec_address (code, "arm_patch_full_rx");
-\tif (!code_rx)
-\t\tcode_rx = code;
-#else
-\tguint8 *code_rx = code;
-#endif
-\tswitch (relocation) {
-\tcase MONO_R_ARM64_B:
-\t\ttarget = MINI_FTNPTR_TO_ADDR (target);
-\t\tif (arm_is_bl_disp (code_rx, target)) {
-\t\t\tarm_b (code, code + (target - code_rx));
-\t\t} else {
-\t\t\tgpointer thunk = create_thunk (cfg, code, target, relocation);
-#ifdef TARGET_LIBNX
-\t\t\tguint8 *thunk_rx = cfg ? mono_codeman_find_exec_address (thunk, "arm_patch_b_thunk") : (guint8 *)thunk;
-\t\t\tif (!thunk_rx)
-\t\t\t\tthunk_rx = (guint8 *)thunk;
-\t\t\tg_assert (arm_is_bl_disp (code_rx, thunk_rx));
-\t\t\tarm_b (code, code + (thunk_rx - code_rx));
-#else
-\t\t\tg_assert (arm_is_bl_disp (code, thunk));
-\t\t\tarm_b (code, thunk);
-#endif
-\t\t}
-\t\tbreak;"""
+\t\tcond = arm_get_bcc_cond (code);
+\t\tarm_bcc (code, cond, target);
+\t\tbreak;
+\t}
+\tcase MONO_R_ARM64_CBZ:
+\t\tarm_set_cbz_target (code, target);
+\t\tbreak;
+\tcase MONO_R_ARM64_IMM: {
+\t\tguint64 imm = (guint64)target;
+\t\tint dreg;
 
-    assert old_apf in s, "mini-arm64.c arm_patch_full B pattern not found!"
-    s = s.replace(old_apf, new_apf, 1)
-
-    old_bl = """\tcase MONO_R_ARM64_BL:
+\t\t/* emit_imm64_template () */
+\t\tdreg = arm_get_movzx_rd (code);
+\t\tarm_movzx (code, dreg, imm & 0xffff, 0);
+\t\tarm_movkx (code, dreg, (imm >> 16) & 0xffff, 16);
+\t\tarm_movkx (code, dreg, (imm >> 32) & 0xffff, 32);
+\t\tarm_movkx (code, dreg, (imm >> 48) & 0xffff, 48);
+\t\tbreak;
+\t}
+\tcase MONO_R_ARM64_BL:
 \t\ttarget = MINI_FTNPTR_TO_ADDR (target);
 \t\tif (arm_is_bl_disp (code, target)) {
 \t\t\tarm_bl (code, target);
@@ -363,18 +360,70 @@ arm_patch_full (MonoCompile *cfg, guint8 *code, guint8 *target, int relocation)
 \t\t\tg_assert (arm_is_bl_disp (code, thunk));
 \t\t\tarm_bl (code, thunk);
 \t\t}
-\t\tbreak;"""
+\t\tbreak;
+\tdefault:
+\t\tg_assert_not_reached ();
+\t}
+}"""
 
-    new_bl = """\tcase MONO_R_ARM64_BL:
-\t\ttarget = MINI_FTNPTR_TO_ADDR (target);
-\t\tif (arm_is_bl_disp (code_rx, target)) {
-\t\t\tarm_bl (code, code + (target - code_rx));
-\t\t} else {
-\t\t\tgpointer thunk = create_thunk (cfg, code, target, relocation);
+    new_apf = """static void
+arm_patch_full (MonoCompile *cfg, guint8 *code, guint8 *target, int relocation)
+{
 #ifdef TARGET_LIBNX
-\t\t\tguint8 *thunk_rx = cfg ? mono_codeman_find_exec_address (thunk, "arm_patch_bl_thunk") : (guint8 *)thunk;
-\t\t\tif (!thunk_rx)
-\t\t\t\tthunk_rx = (guint8 *)thunk;
+\textern void* nx_jit_rw_to_rx (void *address);
+\tguint8 *code_rx = (guint8 *)nx_jit_rw_to_rx (code);
+\tguint8 *target_rx = (guint8 *)nx_jit_rw_to_rx (target);
+#else
+\tguint8 *code_rx = code;
+\tguint8 *target_rx = target;
+#endif
+\tswitch (relocation) {
+\tcase MONO_R_ARM64_B:
+\t\ttarget_rx = MINI_FTNPTR_TO_ADDR (target_rx);
+\t\tif (arm_is_bl_disp (code_rx, target_rx)) {
+\t\t\tarm_b (code, code + (target_rx - code_rx));
+\t\t} else {
+\t\t\tgpointer thunk = create_thunk (cfg, code, target_rx, relocation);
+#ifdef TARGET_LIBNX
+\t\t\tguint8 *thunk_rx = (guint8 *)nx_jit_rw_to_rx (thunk);
+\t\t\tg_assert (arm_is_bl_disp (code_rx, thunk_rx));
+\t\t\tarm_b (code, code + (thunk_rx - code_rx));
+#else
+\t\t\tg_assert (arm_is_bl_disp (code, thunk));
+\t\t\tarm_b (code, thunk);
+#endif
+\t\t}
+\t\tbreak;
+\tcase MONO_R_ARM64_BCC: {
+\t\tint cond;
+
+\t\tcond = arm_get_bcc_cond (code);
+\t\tarm_bcc (code, cond, code + (target_rx - code_rx));
+\t\tbreak;
+\t}
+\tcase MONO_R_ARM64_CBZ:
+\t\tarm_set_cbz_target (code, code + (target_rx - code_rx));
+\t\tbreak;
+\tcase MONO_R_ARM64_IMM: {
+\t\tguint64 imm = (guint64)target_rx;
+\t\tint dreg;
+
+\t\t/* emit_imm64_template () */
+\t\tdreg = arm_get_movzx_rd (code);
+\t\tarm_movzx (code, dreg, imm & 0xffff, 0);
+\t\tarm_movkx (code, dreg, (imm >> 16) & 0xffff, 16);
+\t\tarm_movkx (code, dreg, (imm >> 32) & 0xffff, 32);
+\t\tarm_movkx (code, dreg, (imm >> 48) & 0xffff, 48);
+\t\tbreak;
+\t}
+\tcase MONO_R_ARM64_BL:
+\t\ttarget_rx = MINI_FTNPTR_TO_ADDR (target_rx);
+\t\tif (arm_is_bl_disp (code_rx, target_rx)) {
+\t\t\tarm_bl (code, code + (target_rx - code_rx));
+\t\t} else {
+\t\t\tgpointer thunk = create_thunk (cfg, code, target_rx, relocation);
+#ifdef TARGET_LIBNX
+\t\t\tguint8 *thunk_rx = (guint8 *)nx_jit_rw_to_rx (thunk);
 \t\t\tg_assert (arm_is_bl_disp (code_rx, thunk_rx));
 \t\t\tarm_bl (code, code + (thunk_rx - code_rx));
 #else
@@ -382,20 +431,21 @@ arm_patch_full (MonoCompile *cfg, guint8 *code, guint8 *target, int relocation)
 \t\t\tarm_bl (code, thunk);
 #endif
 \t\t}
-\t\tbreak;"""
+\t\tbreak;
+\tdefault:
+\t\tg_assert_not_reached ();
+\t}
+}"""
 
-    assert old_bl in s, "mini-arm64.c arm_patch_full BL pattern not found!"
-    s = s.replace(old_bl, new_bl, 1)
+    assert old_apf in s, "mini-arm64.c arm_patch_full pattern not found!"
+    s = s.replace(old_apf, new_apf, 1)
 
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(s)
-    print("[OK] Patched mini-arm64.c (create_thunk + arm_patch_full RW/RX)")
-
-def main():
-    root = sys.argv[1]
-    patch_mono_tls(os.path.join(root, "src/mono/mono/utils/mono-tls.c"))
-    patch_codeman_libnx(os.path.join(root, "src/mono/mono/utils/mono-codeman-libnx.c"))
-    patch_mini_arm64(os.path.join(root, "src/mono/mono/mini/mini-arm64.c"))
+    print("[OK] Patched mini-arm64.c (create_thunk + arm_patch_full v2 RW/RX)")
 
 if __name__ == "__main__":
-    main()
+    root = sys.argv[1] if len(sys.argv) > 1 else "."
+    patch_mono_tls(os.path.join(root, "src", "mono", "mono", "utils", "mono-tls.c"))
+    patch_codeman_libnx(root)
+    patch_mini_arm64(root)
