@@ -444,8 +444,86 @@ arm_patch_full (MonoCompile *cfg, guint8 *code, guint8 *target, int relocation)
         f.write(s)
     print("[OK] Patched mini-arm64.c (create_thunk + arm_patch_full v2 RW/RX)")
 
+def patch_mini_c(root):
+    path = os.path.join(root, "src", "mono", "mono", "mini", "mini.c")
+    with open(path, "r", encoding="utf-8") as f:
+        s = f.read()
+
+    if "postprocess_switch_table" in s:
+        print("[OK] mini.c already patched")
+        return
+
+    old = """\t\t\tfor (i = 0; i < patch_info->data.table->table_size; i++) {
+\t\t\t\t/* Might be NULL if the switch is eliminated */
+\t\t\t\tif (patch_info->data.table->table [i]) {
+\t\t\t\t\tg_assert (patch_info->data.table->table [i]->native_offset);
+\t\t\t\t\ttable [i] = GINT_TO_POINTER (patch_info->data.table->table [i]->native_offset);
+\t\t\t\t} else {
+\t\t\t\t\ttable [i] = NULL;
+\t\t\t\t}
+\t\t\t}
+\t\t\tpatch_info->data.table->table = (MonoBasicBlock**)table;"""
+
+    new = """\t\t\ttable = (gpointer *)mono_codeman_enable_write_ex (table, "postprocess_switch_table");
+\t\t\tfor (i = 0; i < patch_info->data.table->table_size; i++) {
+\t\t\t\t/* Might be NULL if the switch is eliminated */
+\t\t\t\tif (patch_info->data.table->table [i]) {
+\t\t\t\t\tg_assert (patch_info->data.table->table [i]->native_offset);
+\t\t\t\t\ttable [i] = GINT_TO_POINTER (patch_info->data.table->table [i]->native_offset);
+\t\t\t\t} else {
+\t\t\t\t\ttable [i] = NULL;
+\t\t\t\t}
+\t\t\t}
+\t\t\ttable = (gpointer *)mono_codeman_disable_write_ex (table, "postprocess_switch_table");
+\t\t\tpatch_info->data.table->table = (MonoBasicBlock**)table;"""
+
+    assert old in s, "mini.c MONO_PATCH_INFO_SWITCH pattern not found!"
+    s = s.replace(old, new, 1)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(s)
+    print("[OK] Patched mini.c (MONO_PATCH_INFO_SWITCH enable_write_ex)")
+
+def patch_mini_runtime_c(root):
+    path = os.path.join(root, "src", "mono", "mono", "mini", "mini-runtime.c")
+    with open(path, "r", encoding="utf-8") as f:
+        s = f.read()
+
+    if "switch_jump_table_rx" in s:
+        print("[OK] mini-runtime.c already patched")
+        return
+
+    old = """\t\tjump_table = (gpointer*)mono_codeman_enable_write_ex (jump_table, G_STRLOC);
+\t\tfor (i = 0; i < patch_info->data.table->table_size; i++) {
+\t\t\tjump_table [i] = code + GPOINTER_TO_INT (patch_info->data.table->table [i]);
+\t\t}
+\t\tjump_table = (gpointer*)mono_codeman_disable_write_ex (jump_table, G_STRLOC);"""
+
+    new = """\t\tjump_table = (gpointer*)mono_codeman_enable_write_ex (jump_table, "switch_jump_table_rx");
+#if defined(HOST_LIBNX) && defined(TARGET_LIBNX)
+\t\t{
+\t\t\textern void* nx_jit_rw_to_rx (const void *address);
+\t\t\tguint8 *code_rx = (guint8 *)nx_jit_rw_to_rx (code);
+\t\t\tfor (i = 0; i < patch_info->data.table->table_size; i++) {
+\t\t\t\tjump_table [i] = code_rx + GPOINTER_TO_INT (patch_info->data.table->table [i]);
+\t\t\t}
+\t\t}
+#else
+\t\tfor (i = 0; i < patch_info->data.table->table_size; i++) {
+\t\t\tjump_table [i] = code + GPOINTER_TO_INT (patch_info->data.table->table [i]);
+\t\t}
+#endif
+\t\tjump_table = (gpointer*)mono_codeman_disable_write_ex (jump_table, "switch_jump_table_rx");"""
+
+    assert old in s, "mini-runtime.c MONO_PATCH_INFO_SWITCH pattern not found!"
+    s = s.replace(old, new, 1)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(s)
+    print("[OK] Patched mini-runtime.c (MONO_PATCH_INFO_SWITCH code_rx)")
+
 if __name__ == "__main__":
     root = sys.argv[1] if len(sys.argv) > 1 else "."
     patch_mono_tls(os.path.join(root, "src", "mono", "mono", "utils", "mono-tls.c"))
     patch_codeman_libnx(root)
     patch_mini_arm64(root)
+    patch_mini_c(root)
+    patch_mini_runtime_c(root)
