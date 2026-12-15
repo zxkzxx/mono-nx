@@ -148,7 +148,7 @@ void nx_jit_free(JitAreaNode* node)
     mono_os_mutex_unlock(&g_jit_list_mutex);
 }
 
-void* nx_jit_rw_to_rx(void* address)
+void* nx_jit_rw_to_rx(const void* address)
 {
     if (g_pool_ready && address)
     {
@@ -157,7 +157,7 @@ void* nx_jit_rw_to_rx(void* address)
         if (addr >= rw && addr < rw + (intptr_t)g_pool_jit.size)
             return (void*)((intptr_t)g_pool_jit.rx_addr + (addr - rw));
     }
-    return address;
+    return (void*)address;
 }
 
 JitAreaNode* nx_jit_find_area(void* address, JIT_AREA_LOOKUP type, ptrdiff_t* offset)
@@ -264,8 +264,8 @@ def patch_mini_arm64(root):
 \t\torig_target = mono_arch_get_call_target (code + 4);"""
 
     new_ct_1 = """\t} else {
-#ifdef TARGET_LIBNX
-\t\textern void* nx_jit_rw_to_rx (void *address);
+#if defined(HOST_LIBNX) && defined(TARGET_LIBNX)
+\t\textern void* nx_jit_rw_to_rx (const void *address);
 \t\tguint8 *code_rx = (guint8 *)nx_jit_rw_to_rx (code);
 \t\ttarget = (guint8 *)nx_jit_rw_to_rx (target);
 \t\tji = mini_jit_info_table_find (code_rx);
@@ -279,7 +279,7 @@ def patch_mini_arm64(root):
 \t\tthunks = (guint8*)ji->code_start + info->thunks_offset;
 \t\tthunks_size = info->thunks_size;
 
-#ifdef TARGET_LIBNX
+#if defined(HOST_LIBNX) && defined(TARGET_LIBNX)
 \t\torig_target = mono_arch_get_call_target (code_rx + 4);
 #else
 \t\torig_target = mono_arch_get_call_target (code + 4);
@@ -294,7 +294,7 @@ def patch_mini_arm64(root):
 
 \t\treturn target_thunk;"""
 
-    new_ct_2 = """#ifdef TARGET_LIBNX
+    new_ct_2 = """#if defined(HOST_LIBNX) && defined(TARGET_LIBNX)
 \t\t{
 \t\t\tguint8 *thunk_rw = mono_codeman_enable_write_ex (target_thunk, "create_thunk_emit");
 \t\t\temit_thunk (thunk_rw, target);
@@ -369,8 +369,8 @@ arm_patch_full (MonoCompile *cfg, guint8 *code, guint8 *target, int relocation)
     new_apf = """static void
 arm_patch_full (MonoCompile *cfg, guint8 *code, guint8 *target, int relocation)
 {
-#ifdef TARGET_LIBNX
-\textern void* nx_jit_rw_to_rx (void *address);
+#if defined(HOST_LIBNX) && defined(TARGET_LIBNX)
+\textern void* nx_jit_rw_to_rx (const void *address);
 \tguint8 *code_rx = (guint8 *)nx_jit_rw_to_rx (code);
 \tguint8 *target_rx = (guint8 *)nx_jit_rw_to_rx (target);
 #else
@@ -384,7 +384,7 @@ arm_patch_full (MonoCompile *cfg, guint8 *code, guint8 *target, int relocation)
 \t\t\tarm_b (code, code + (target_rx - code_rx));
 \t\t} else {
 \t\t\tgpointer thunk = create_thunk (cfg, code, target_rx, relocation);
-#ifdef TARGET_LIBNX
+#if defined(HOST_LIBNX) && defined(TARGET_LIBNX)
 \t\t\tguint8 *thunk_rx = (guint8 *)nx_jit_rw_to_rx (thunk);
 \t\t\tg_assert (arm_is_bl_disp (code_rx, thunk_rx));
 \t\t\tarm_b (code, code + (thunk_rx - code_rx));
@@ -422,7 +422,7 @@ arm_patch_full (MonoCompile *cfg, guint8 *code, guint8 *target, int relocation)
 \t\t\tarm_bl (code, code + (target_rx - code_rx));
 \t\t} else {
 \t\t\tgpointer thunk = create_thunk (cfg, code, target_rx, relocation);
-#ifdef TARGET_LIBNX
+#if defined(HOST_LIBNX) && defined(TARGET_LIBNX)
 \t\t\tguint8 *thunk_rx = (guint8 *)nx_jit_rw_to_rx (thunk);
 \t\t\tg_assert (arm_is_bl_disp (code_rx, thunk_rx));
 \t\t\tarm_bl (code, code + (thunk_rx - code_rx));
